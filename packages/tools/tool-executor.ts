@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import type { ToolCall, ToolMessage } from "@odin/shared";
@@ -14,21 +15,135 @@ export interface ToolExecutorOptions {
 export const DEFAULT_MAX_BYTES = 50 * 1024; // 50KB
 export const DEFAULT_MAX_LINES = 1000;
 export const DEFAULT_LOG_DIR = ".odin/tmp";
+const MAX_LOG_ID_PREFIX_LENGTH = 120;
 
-export function isStructuredJson(content: string): boolean {
+export interface TruncateResult {
+  truncated: boolean;
+  preview: string;
+  totalLines: number;
+  totalBytes: number;
+}
+
+export function formatByteLimit(bytes: number): string {
+  if (bytes >= 1024 && bytes % 1024 === 0) {
+    return `${bytes / 1024}KB`;
+  }
+  return `${bytes} bytes`;
+}
+
+export function sanitizeLogId(toolCallId: string): string {
+  const rawId = toolCallId || "unknown";
+  const sanitized = rawId.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const isReservedDot = sanitized === "." || sanitized === "..";
+  if (
+    !isReservedDot &&
+    sanitized === rawId &&
+    sanitized.length <= MAX_LOG_ID_PREFIX_LENGTH
+  ) {
+    return sanitized;
+  }
+  const prefix = isReservedDot
+    ? "_"
+    : sanitized.slice(0, MAX_LOG_ID_PREFIX_LENGTH);
+  const hash = createHash("sha256").update(rawId).digest("hex").slice(0, 8);
+  return `${prefix}-${hash}`;
+}
+
+export function truncateToLimits(
+  content: string,
+  maxBytes: number = DEFAULT_MAX_BYTES,
+  maxLines: number = DEFAULT_MAX_LINES,
+): TruncateResult {
+  const lines = content.split("\n");
+  const totalLines = lines.length;
+  const totalBytes = Buffer.byteLength(content, "utf-8");
+
+  if (totalLines <= maxLines && totalBytes <= maxBytes) {
+    return {
+      truncated: false,
+      preview: content,
+      totalLines,
+      totalBytes,
+    };
+  }
+
+  let preview = lines.slice(0, maxLines).join("\n");
+  if (Buffer.byteLength(preview, "utf-8") > maxBytes) {
+    if (maxBytes <= 0) {
+      preview = "";
+    } else {
+      const buf = Buffer.from(preview, "utf-8");
+      let end = maxBytes;
+      while (end > 0) {
+        const byte = buf[end];
+        if (byte === undefined || (byte & 0xc0) !== 0x80) {
+          break;
+        }
+        end--;
+      }
+      preview = buf.subarray(0, end).toString("utf-8");
+    }
+  }
+
+  return {
+    truncated: true,
+    preview,
+    totalLines,
+    totalBytes,
+  };
+}
+
+function cleanLogDirectory(logDir: string): string {
+  const stripped = logDir.replace(/[/\\]+$/, "");
+  if (stripped.length === 0) {
+    return logDir.length > 0 ? logDir[0]! : DEFAULT_LOG_DIR;
+  }
+  return /^[a-zA-Z]:$/.test(stripped) ? `${stripped}${path.sep}` : stripped;
+}
+
+function formatLogDisplayPath(cleanDir: string, fileName: string): string {
+  const normalizedDir = cleanDir.replace(/\\/g, "/");
+  return normalizedDir.endsWith("/")
+    ? `${normalizedDir}${fileName}`
+    : `${normalizedDir}/${fileName}`;
+}
+
+function tryParseStructuredJson(content: string): object | null {
   const trimmed = content.trim();
   if (
     (!trimmed.startsWith("{") || !trimmed.endsWith("}")) &&
     (!trimmed.startsWith("[") || !trimmed.endsWith("]"))
   ) {
-    return false;
+    return null;
   }
   try {
-    const parsed = JSON.parse(trimmed);
-    return typeof parsed === "object" && parsed !== null;
+    const parsed: unknown = JSON.parse(trimmed);
+    return typeof parsed === "object" && parsed !== null ? parsed : null;
   } catch {
+    return null;
+  }
+}
+
+function isBashEnvelope(
+  value: object,
+): value is Record<string, unknown> & {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+} {
+  if (Array.isArray(value)) {
     return false;
   }
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.stdout === "string" &&
+    typeof record.stderr === "string" &&
+    typeof record.exitCode === "number"
+  );
+}
+
+export function isStructuredJson(content: string): boolean {
+  return tryParseStructuredJson(content) !== null;
 }
 
 export interface ToolCallbacks {
@@ -56,60 +171,112 @@ export class ToolExecutor {
     this.logDir = options.logDir ?? DEFAULT_LOG_DIR;
   }
 
+  private async persistAndFormatTruncation(
+    content: string,
+    truncated: TruncateResult,
+    toolCallId: string,
+    suffix = "",
+  ): Promise<string> {
+    const cleanLogDir = cleanLogDirectory(this.logDir);
+    const safeId = sanitizeLogId(toolCallId);
+    const logFileName = `${safeId}${suffix}.log`;
+    const logFilePath = path.join(cleanLogDir, logFileName);
+    const normalizedLogPath = formatLogDisplayPath(cleanLogDir, logFileName);
+
+    let logSaveError: string | undefined;
+    let gitignoreWarning: string | undefined;
+    try {
+      await fs.mkdir(cleanLogDir, { recursive: true });
+      try {
+        const gitignorePath = path.join(cleanLogDir, ".gitignore");
+        await fs.writeFile(gitignorePath, "*\n", { flag: "wx" });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+          gitignoreWarning = `warning: failed to create .gitignore (${error instanceof Error ? error.message : String(error)})`;
+        }
+      }
+      await fs.writeFile(logFilePath, content, "utf-8");
+    } catch (error) {
+      logSaveError = error instanceof Error ? error.message : String(error);
+    }
+
+    const saveStatus = logSaveError
+      ? `Failed to save full output to ${normalizedLogPath}: ${logSaveError}`
+      : `Full output saved to: ${normalizedLogPath}${gitignoreWarning ? ` (${gitignoreWarning})` : ""}`;
+
+    const limitDescription = `${formatByteLimit(this.maxBytes)} or ${this.maxLines} lines`;
+    const notice = `\n\n[Output truncated: exceeded size limit (${limitDescription}). Original size: ${truncated.totalLines} lines, ${truncated.totalBytes} bytes (${(truncated.totalBytes / 1024).toFixed(1)}KB). ${saveStatus}]`;
+
+    return truncated.preview + notice;
+  }
+
+  private async guardText(
+    content: string,
+    toolCallId: string,
+    suffix: string,
+  ): Promise<string> {
+    if (content.length === 0) {
+      return content;
+    }
+    const truncated = truncateToLimits(content, this.maxBytes, this.maxLines);
+    if (!truncated.truncated) {
+      return content;
+    }
+    return this.persistAndFormatTruncation(
+      content,
+      truncated,
+      toolCallId,
+      suffix,
+    );
+  }
+
   public async applySizeGuard(
     content: string,
     toolCallId: string,
+    _toolName?: string,
   ): Promise<string> {
     if (typeof content !== "string" || content.length === 0) {
       return content;
     }
 
-    const lines = content.split("\n");
-    const totalLines = lines.length;
-    const totalBytes = Buffer.byteLength(content, "utf-8");
-
-    const exceedsLines = totalLines > this.maxLines;
-    const exceedsBytes = totalBytes > this.maxBytes;
+    const initial = truncateToLimits(content, this.maxBytes, this.maxLines);
 
     // Small results or results at boundary stay byte-identical
-    if (!exceedsLines && !exceedsBytes) {
+    if (!initial.truncated) {
       return content;
     }
 
-    // Structured/JSON tool results must never be truncated in a way that breaks their schema
-    if (isStructuredJson(content)) {
+    const parsed = tryParseStructuredJson(content);
+    if (parsed !== null) {
+      if (isBashEnvelope(parsed)) {
+        const guardedStdout = await this.guardText(
+          parsed.stdout,
+          toolCallId,
+          "-stdout",
+        );
+        const guardedStderr = await this.guardText(
+          parsed.stderr,
+          toolCallId,
+          "-stderr",
+        );
+        if (
+          guardedStdout === parsed.stdout &&
+          guardedStderr === parsed.stderr
+        ) {
+          return content;
+        }
+        return JSON.stringify({
+          ...parsed,
+          stdout: guardedStdout,
+          stderr: guardedStderr,
+        });
+      }
+
+      // Structured/JSON tool results must never be truncated in a way that breaks their schema
       return content;
     }
 
-    // Ensure directory exists and keep out of version control
-    const cleanLogDir = this.logDir.replace(/[/\\]+$/, "");
-    await fs.mkdir(cleanLogDir, { recursive: true });
-    try {
-      const gitignorePath = path.join(cleanLogDir, ".gitignore");
-      await fs.writeFile(gitignorePath, "*\n", { flag: "wx" });
-    } catch {
-      // Already exists or ignore
-    }
-
-    const safeId = (toolCallId || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_");
-    const logFileName = `${safeId}.log`;
-    const logFilePath = path.join(cleanLogDir, logFileName);
-
-    // Write complete original output to log file
-    await fs.writeFile(logFilePath, content, "utf-8");
-
-    const normalizedLogPath = `${cleanLogDir.replace(/\\/g, "/")}/${logFileName}`;
-
-    // Create bounded preview (bounded by maxLines and maxBytes)
-    let preview = lines.slice(0, this.maxLines).join("\n");
-    if (Buffer.byteLength(preview, "utf-8") > this.maxBytes) {
-      const buf = Buffer.from(preview, "utf-8").subarray(0, this.maxBytes);
-      preview = buf.toString("utf-8");
-    }
-
-    const notice = `\n\n[Output truncated: exceeded size limit (roughly 50KB or 1000 lines). Original size: ${totalLines} lines, ${totalBytes} bytes (${(totalBytes / 1024).toFixed(1)}KB). Full output saved to: ${normalizedLogPath}]`;
-
-    return preview + notice;
+    return this.persistAndFormatTruncation(content, initial, toolCallId);
   }
 
   private async executeSingle(
@@ -155,7 +322,11 @@ export class ToolExecutor {
           }),
       });
 
-      const content = await this.applySizeGuard(result.content, call.id);
+      const content = await this.applySizeGuard(
+        result.content,
+        call.id,
+        call.name,
+      );
 
       const message: ToolMessage = {
         role: "tool",

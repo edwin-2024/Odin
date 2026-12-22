@@ -1,15 +1,20 @@
 import { describe, it, expect, beforeEach, afterEach } from "bun:test";
 import { promises as fs } from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
   ToolExecutor,
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
   isStructuredJson,
+  sanitizeLogId,
 } from "./tool-executor";
+import { BashTool } from "./bash-tool";
+import { GitDiffTool } from "./git-diff";
 import { ToolRegistry } from "./registry";
 import type { Tool, ToolResult } from "./tool";
-import type { PermissionManager } from "@odin/runtime";
+import type { Git, PermissionManager, Terminal } from "@odin/runtime";
+import { TerminalStream } from "@odin/runtime/terminal/terminal-stream";
 import type { ToolCall } from "@odin/shared";
 
 class MockCommandTool implements Tool<{ output: string }> {
@@ -31,37 +36,52 @@ class MockCommandTool implements Tool<{ output: string }> {
   }
 }
 
+function createMockTerminal(
+  stdout: string,
+  stderr: string,
+  exitCode: number,
+): Terminal {
+  return {
+    run(): TerminalStream {
+      const stream = new TerminalStream();
+      if (stdout.length > 0) {
+        stream.push({ type: "stdout", data: stdout });
+      }
+      if (stderr.length > 0) {
+        stream.push({ type: "stderr", data: stderr });
+      }
+      stream.push({ type: "exit", code: exitCode });
+      stream.close();
+      return stream;
+    },
+  };
+}
+
 const mockAllowPermissions: PermissionManager = {
   request: async () => "allow-always",
 };
 
 describe("ToolExecutor Output Size Guard", () => {
-  const testTmpDir = path.join(".odin", "tmp");
-
-  const cleanTestLogs = async () => {
-    try {
-      const files = await fs.readdir(testTmpDir);
-      for (const file of files) {
-        if (file.startsWith("test_")) {
-          await fs.unlink(path.join(testTmpDir, file)).catch(() => {});
-        }
-      }
-    } catch {
-      // Directory may not exist yet
-    }
-  };
+  let testTmpDir: string;
+  let normalizedTmpDir: string;
 
   beforeEach(async () => {
-    await cleanTestLogs();
+    testTmpDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "odin-tool-executor-test-"),
+    );
+    normalizedTmpDir = testTmpDir.replace(/\\/g, "/");
   });
 
   afterEach(async () => {
-    await cleanTestLogs();
+    await fs.rm(testTmpDir, { recursive: true, force: true });
   });
+
+  const createExecutor = (options = {}) =>
+    new ToolExecutor({ logDir: testTmpDir, ...options });
 
   describe("Under the limit untouched", () => {
     it("leaves small free-text output byte-identical and does not write log file", async () => {
-      const executor = new ToolExecutor();
+      const executor = createExecutor();
       const registry = new ToolRegistry();
       const tool = new MockCommandTool("echo_cmd");
       registry.register(tool);
@@ -92,8 +112,8 @@ describe("ToolExecutor Output Size Guard", () => {
   });
 
   describe("Over the limit truncated with log file written", () => {
-    it("truncates output exceeding 1000 lines, writes full log, and formats notice correctly", async () => {
-      const executor = new ToolExecutor();
+    it("truncates output exceeding 1000 lines, writes full log and .gitignore, and formats notice accurately", async () => {
+      const executor = createExecutor();
       const registry = new ToolRegistry();
       const tool = new MockCommandTool("long_output_cmd");
       registry.register(tool);
@@ -119,22 +139,23 @@ describe("ToolExecutor Output Size Guard", () => {
 
       expect(result).toBeDefined();
 
-      // Check log file
+      // Check log file and .gitignore
       const logPath = path.join(testTmpDir, `${callId}.log`);
-      const logExists = await fs
-        .access(logPath)
-        .then(() => true)
-        .catch(() => false);
-      expect(logExists).toBe(true);
-
       const savedLog = await fs.readFile(logPath, "utf-8");
       expect(savedLog).toBe(fullOutput);
 
+      const gitignore = await fs.readFile(
+        path.join(testTmpDir, ".gitignore"),
+        "utf-8",
+      );
+      expect(gitignore).toBe("*\n");
+
       // Check truncation notice content
       expect(result!.content).toContain(
-        "[Output truncated: exceeded size limit",
+        "[Output truncated: exceeded size limit (50KB or 1000 lines).",
       );
-      expect(result!.content).toContain(`.odin/tmp/${callId}.log`);
+      expect(result!.content).not.toContain("roughly");
+      expect(result!.content).toContain(`${normalizedTmpDir}/${callId}.log`);
       expect(result!.content).toContain("1200 lines");
       expect(result!.content).toContain(
         String(Buffer.byteLength(fullOutput, "utf-8")),
@@ -149,7 +170,7 @@ describe("ToolExecutor Output Size Guard", () => {
     });
 
     it("truncates output exceeding 50KB, writes full log, and bounds preview to 50KB", async () => {
-      const executor = new ToolExecutor();
+      const executor = createExecutor();
       const registry = new ToolRegistry();
       const tool = new MockCommandTool("huge_bytes_cmd");
       registry.register(tool);
@@ -182,9 +203,9 @@ describe("ToolExecutor Output Size Guard", () => {
 
       // Check notice contains full log path and original size
       expect(result!.content).toContain(
-        "[Output truncated: exceeded size limit",
+        "[Output truncated: exceeded size limit (50KB or 1000 lines).",
       );
-      expect(result!.content).toContain(`.odin/tmp/${callId}.log`);
+      expect(result!.content).toContain(`${normalizedTmpDir}/${callId}.log`);
       expect(result!.content).toContain("50 lines");
       expect(result!.content).toContain(String(fullBytes));
 
@@ -194,11 +215,76 @@ describe("ToolExecutor Output Size Guard", () => {
         50 * 1024,
       );
     });
+
+    it("reflects custom maxBytes and maxLines accurately in the notice", async () => {
+      const kbExecutor = createExecutor({ maxBytes: 2048, maxLines: 5 });
+      const kbResult = await kbExecutor.applySizeGuard(
+        "1\n2\n3\n4\n5\n6\n7",
+        "custom_kb",
+      );
+      expect(kbResult).toContain(
+        "[Output truncated: exceeded size limit (2KB or 5 lines).",
+      );
+      expect(kbResult).not.toContain("50KB");
+      expect(kbResult).not.toContain("1000 lines");
+      expect(kbResult).not.toContain("roughly");
+
+      const byteExecutor = createExecutor({ maxBytes: 100, maxLines: 10 });
+      const byteResult = await byteExecutor.applySizeGuard(
+        "x".repeat(150),
+        "custom_bytes",
+      );
+      expect(byteResult).toContain(
+        "[Output truncated: exceeded size limit (100 bytes or 10 lines).",
+      );
+    });
+  });
+
+  describe("UTF-8 multi-byte boundary slicing", () => {
+    it("cuts emoji (4-byte) sequences cleanly on code-point boundaries without U+FFFD", async () => {
+      const executor = createExecutor({ maxBytes: 10, maxLines: 100 });
+      // "ab" (2 bytes) + 😀 (4 bytes) + 😀 (4 bytes) + 😀 (4 bytes) = 14 bytes
+      const content = "ab😀😀😀";
+      const result = await executor.applySizeGuard(content, "utf8_emoji_exact");
+      const [preview] = result.split("\n\n[Output truncated:");
+      expect(preview).toBe("ab😀😀");
+      expect(preview).not.toContain("\uFFFD");
+      expect(Buffer.byteLength(preview!, "utf-8")).toBe(10);
+
+      // maxBytes = 9 cuts inside the 2nd emoji; must back up to 6 bytes ("ab😀")
+      const splitExecutor = createExecutor({ maxBytes: 9, maxLines: 100 });
+      const splitResult = await splitExecutor.applySizeGuard(
+        content,
+        "utf8_emoji_split",
+      );
+      const [splitPreview] = splitResult.split("\n\n[Output truncated:");
+      expect(splitPreview).toBe("ab😀");
+      expect(splitPreview).not.toContain("\uFFFD");
+      expect(Buffer.byteLength(splitPreview!, "utf-8")).toBeLessThanOrEqual(9);
+
+      const savedLog = await fs.readFile(
+        path.join(testTmpDir, "utf8_emoji_split.log"),
+        "utf-8",
+      );
+      expect(savedLog).toBe(content);
+    });
+
+    it("cuts CJK (3-byte) sequences cleanly on code-point boundaries without U+FFFD", async () => {
+      const executor = createExecutor({ maxBytes: 8, maxLines: 100 });
+      // "a" (1) + 中 (3) + 文 (3) + 字 (3) = 10 bytes; 8 lands inside 字 (bytes 7..9)
+      const content = "a中文字";
+      const result = await executor.applySizeGuard(content, "utf8_cjk_split");
+      const [preview] = result.split("\n\n[Output truncated:");
+      expect(preview).toBe("a中文");
+      expect(preview).not.toContain("\uFFFD");
+      expect(Buffer.byteLength(preview!, "utf-8")).toBe(7);
+      expect(Buffer.byteLength(preview!, "utf-8")).toBeLessThanOrEqual(8);
+    });
   });
 
   describe("Boundary values", () => {
     it("leaves output with exactly 1000 lines untouched (byte-identical)", async () => {
-      const executor = new ToolExecutor();
+      const executor = createExecutor();
       const lines = Array.from({ length: 1000 }, (_, i) => `line ${i + 1}`);
       const content = lines.join("\n");
       expect(Buffer.byteLength(content, "utf-8")).toBeLessThanOrEqual(
@@ -220,7 +306,7 @@ describe("ToolExecutor Output Size Guard", () => {
     });
 
     it("truncates output with 1001 lines and writes log file", async () => {
-      const executor = new ToolExecutor();
+      const executor = createExecutor();
       const lines = Array.from({ length: 1001 }, (_, i) => `line ${i + 1}`);
       const content = lines.join("\n");
 
@@ -241,7 +327,7 @@ describe("ToolExecutor Output Size Guard", () => {
     });
 
     it("leaves output with exactly 50KB (51200 bytes) untouched (byte-identical)", async () => {
-      const executor = new ToolExecutor();
+      const executor = createExecutor();
       // Single line of exactly 51200 bytes
       const content = "a".repeat(DEFAULT_MAX_BYTES);
       expect(Buffer.byteLength(content, "utf-8")).toBe(51200);
@@ -261,7 +347,7 @@ describe("ToolExecutor Output Size Guard", () => {
     });
 
     it("truncates output with 50KB + 1 byte (51201 bytes) and writes log file", async () => {
-      const executor = new ToolExecutor();
+      const executor = createExecutor();
       const content = "a".repeat(DEFAULT_MAX_BYTES + 1);
       expect(Buffer.byteLength(content, "utf-8")).toBe(51201);
 
@@ -285,9 +371,142 @@ describe("ToolExecutor Output Size Guard", () => {
     });
   });
 
+  describe("BashTool JSON envelope guarding", () => {
+    it("truncates runaway stdout and stderr fields while keeping valid JSON and exitCode intact", async () => {
+      const hugeStdout = Array.from(
+        { length: 1200 },
+        (_, i) => `out ${i + 1}`,
+      ).join("\n");
+      const hugeStderr = "E".repeat(DEFAULT_MAX_BYTES + 5000);
+      const bashTool = new BashTool(
+        createMockTerminal(hugeStdout, hugeStderr, 2),
+      );
+      const registry = new ToolRegistry();
+      registry.register(bashTool);
+      const executor = createExecutor();
+
+      const [result] = await executor.execute(
+        [{ id: "bash_runaway", name: "bash", input: { command: "noisy" } }],
+        { registry, permissions: mockAllowPermissions },
+      );
+
+      const parsed = JSON.parse(result!.content) as {
+        stdout: string;
+        stderr: string;
+        exitCode: number;
+      };
+      expect(parsed.exitCode).toBe(2);
+      expect(parsed.stdout).toContain("[Output truncated:");
+      expect(parsed.stdout).toContain(
+        `${normalizedTmpDir}/bash_runaway-stdout.log`,
+      );
+      expect(parsed.stderr).toContain("[Output truncated:");
+      expect(parsed.stderr).toContain(
+        `${normalizedTmpDir}/bash_runaway-stderr.log`,
+      );
+
+      const [stdoutPreview] = parsed.stdout.split("\n\n[Output truncated:");
+      expect(stdoutPreview!.split("\n").length).toBe(DEFAULT_MAX_LINES);
+      const [stderrPreview] = parsed.stderr.split("\n\n[Output truncated:");
+      expect(Buffer.byteLength(stderrPreview!, "utf-8")).toBeLessThanOrEqual(
+        DEFAULT_MAX_BYTES,
+      );
+
+      expect(
+        await fs.readFile(
+          path.join(testTmpDir, "bash_runaway-stdout.log"),
+          "utf-8",
+        ),
+      ).toBe(hugeStdout);
+      expect(
+        await fs.readFile(
+          path.join(testTmpDir, "bash_runaway-stderr.log"),
+          "utf-8",
+        ),
+      ).toBe(hugeStderr);
+    });
+
+    it("truncates bash stdout even when stdout itself is valid JSON, leaving small stderr untouched", async () => {
+      const hugeJsonStdout = JSON.stringify(
+        Array.from({ length: 1500 }, (_, i) => ({ index: i, val: "payload" })),
+        null,
+        2,
+      );
+      const bashTool = new BashTool(
+        createMockTerminal(hugeJsonStdout, "minor warning\n", 0),
+      );
+      const registry = new ToolRegistry();
+      registry.register(bashTool);
+      const executor = createExecutor();
+
+      const [result] = await executor.execute(
+        [{ id: "bash_json_out", name: "bash", input: { command: "cat big.json" } }],
+        { registry, permissions: mockAllowPermissions },
+      );
+
+      const parsed = JSON.parse(result!.content) as {
+        stdout: string;
+        stderr: string;
+        exitCode: number;
+      };
+      expect(parsed.exitCode).toBe(0);
+      expect(parsed.stdout).toContain("[Output truncated:");
+      expect(parsed.stderr).toBe("minor warning\n");
+
+      const stderrLogExists = await fs
+        .access(path.join(testTmpDir, "bash_json_out-stderr.log"))
+        .then(() => true)
+        .catch(() => false);
+      expect(stderrLogExists).toBe(false);
+      expect(
+        await fs.readFile(
+          path.join(testTmpDir, "bash_json_out-stdout.log"),
+          "utf-8",
+        ),
+      ).toBe(hugeJsonStdout);
+    });
+  });
+
+  describe("GitDiffTool single-layer truncation through ToolExecutor", () => {
+    it("truncates runaway git_diff once and saves the complete diff in the log file", async () => {
+      const fullDiff = Array.from(
+        { length: 1200 },
+        (_, i) => `+diff line ${i + 1}`,
+      ).join("\n");
+      const mockGit: Git = {
+        status: async () => ({
+          branch: "main",
+          staged: [],
+          modified: [],
+          untracked: [],
+        }),
+        diff: async () => fullDiff,
+        log: async () => [],
+        commit: async () => {},
+      };
+
+      const registry = new ToolRegistry();
+      registry.register(new GitDiffTool(mockGit));
+      const executor = createExecutor();
+
+      const [result] = await executor.execute(
+        [{ id: "git_diff_once", name: "git_diff", input: {} }],
+        { registry, permissions: mockAllowPermissions },
+      );
+
+      expect(result!.content).toContain("[Output truncated:");
+      expect(result!.content).not.toContain("[Diff truncated:");
+      const savedLog = await fs.readFile(
+        path.join(testTmpDir, "git_diff_once.log"),
+        "utf-8",
+      );
+      expect(savedLog).toBe(fullDiff);
+    });
+  });
+
   describe("Structured/JSON tool results schema preservation", () => {
     it("never truncates structured JSON objects even if exceeding 1000 lines or 50KB", async () => {
-      const executor = new ToolExecutor();
+      const executor = createExecutor();
       const largeObject: Record<string, string> = {};
       for (let i = 0; i < 1500; i++) {
         largeObject[`key_${i}`] = `value_${i}_data`;
@@ -316,7 +535,7 @@ describe("ToolExecutor Output Size Guard", () => {
     });
 
     it("never truncates structured JSON arrays even if exceeding 50KB", async () => {
-      const executor = new ToolExecutor();
+      const executor = createExecutor();
       const largeArray = Array.from({ length: 2000 }, (_, i) => ({
         id: i,
         message: "sample log entry for testing json preservation",
@@ -338,9 +557,74 @@ describe("ToolExecutor Output Size Guard", () => {
     });
   });
 
+  describe("safeId collision resistance and length bounds", () => {
+    it("prevents collisions between sanitized IDs like call:1 and call/1", async () => {
+      const executor = createExecutor({ maxBytes: 10, maxLines: 100 });
+      const contentA = "OUTPUT_FROM_COLON_CALL";
+      const contentB = "OUTPUT_FROM_SLASH_CALL";
+
+      const idA = sanitizeLogId("call:1");
+      const idB = sanitizeLogId("call/1");
+      expect(idA).not.toBe(idB);
+      expect(sanitizeLogId("clean_id-1.0")).toBe("clean_id-1.0");
+      expect(sanitizeLogId("..")).not.toBe("..");
+
+      await executor.applySizeGuard(contentA, "call:1");
+      await executor.applySizeGuard(contentB, "call/1");
+
+      expect(
+        await fs.readFile(path.join(testTmpDir, `${idA}.log`), "utf-8"),
+      ).toBe(contentA);
+      expect(
+        await fs.readFile(path.join(testTmpDir, `${idB}.log`), "utf-8"),
+      ).toBe(contentB);
+    });
+
+    it("caps very long toolCallId (>300 chars) deterministically to avoid ENAMETOOLONG", async () => {
+      const executor = createExecutor({ maxBytes: 10, maxLines: 100 });
+      const longId = "a".repeat(350);
+      const longIdVariant = `${"a".repeat(349)}b`;
+      const content = "LONG_ID_FULL_CONTENT";
+
+      const safeId = sanitizeLogId(longId);
+      const safeIdVariant = sanitizeLogId(longIdVariant);
+      expect(safeId.length).toBeLessThan(140);
+      expect(safeId).not.toBe(safeIdVariant);
+
+      const result = await executor.applySizeGuard(content, longId);
+      expect(result).toContain(`${safeId}.log`);
+      expect(
+        await fs.readFile(path.join(testTmpDir, `${safeId}.log`), "utf-8"),
+      ).toBe(content);
+    });
+  });
+
+  describe("Graceful fallback on log write failure", () => {
+    it("returns bounded preview and failure notice when logDir cannot be created", async () => {
+      const blockingFile = path.join(testTmpDir, "not-a-directory");
+      await fs.writeFile(blockingFile, "blocker", "utf-8");
+
+      const executor = new ToolExecutor({
+        logDir: blockingFile,
+        maxBytes: 20,
+        maxLines: 5,
+      });
+
+      const content = "123456789012345678901234567890";
+      const result = await executor.applySizeGuard(content, "write_fail_call");
+
+      const [preview] = result.split("\n\n[Output truncated:");
+      expect(preview).toBe("12345678901234567890");
+      expect(result).toContain(
+        "[Output truncated: exceeded size limit (20 bytes or 5 lines).",
+      );
+      expect(result).toContain("Failed to save full output to");
+    });
+  });
+
   describe("Parallel and serial execution via ToolExecutor.execute", () => {
     it("guards both parallel and serial tool executions simultaneously", async () => {
-      const executor = new ToolExecutor();
+      const executor = createExecutor();
       const registry = new ToolRegistry();
 
       const parallelTool = new MockCommandTool("parallel_cmd", "parallel");
@@ -378,11 +662,15 @@ describe("ToolExecutor Output Size Guard", () => {
       expect(results.length).toBe(2);
       expect(results[0]!.toolCallId).toBe("test_call_par");
       expect(results[0]!.content).toContain("[Output truncated:");
-      expect(results[0]!.content).toContain(".odin/tmp/test_call_par.log");
+      expect(results[0]!.content).toContain(
+        `${normalizedTmpDir}/test_call_par.log`,
+      );
 
       expect(results[1]!.toolCallId).toBe("test_call_ser");
       expect(results[1]!.content).toContain("[Output truncated:");
-      expect(results[1]!.content).toContain(".odin/tmp/test_call_ser.log");
+      expect(results[1]!.content).toContain(
+        `${normalizedTmpDir}/test_call_ser.log`,
+      );
 
       const logPar = await fs.readFile(
         path.join(testTmpDir, "test_call_par.log"),
