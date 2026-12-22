@@ -405,9 +405,17 @@ describe("ToolExecutor Output Size Guard", () => {
         `${normalizedTmpDir}/bash_runaway-stderr.log`,
       );
 
+      expect(Buffer.byteLength(result!.content, "utf-8")).toBeLessThanOrEqual(
+        DEFAULT_MAX_BYTES,
+      );
       const [stdoutPreview] = parsed.stdout.split("\n\n[Output truncated:");
-      expect(stdoutPreview!.split("\n").length).toBe(DEFAULT_MAX_LINES);
       const [stderrPreview] = parsed.stderr.split("\n\n[Output truncated:");
+      expect(stdoutPreview!.split("\n").length).toBeLessThanOrEqual(
+        DEFAULT_MAX_LINES,
+      );
+      expect(
+        stdoutPreview!.split("\n").length + stderrPreview!.split("\n").length,
+      ).toBeLessThanOrEqual(DEFAULT_MAX_LINES);
       expect(Buffer.byteLength(stderrPreview!, "utf-8")).toBeLessThanOrEqual(
         DEFAULT_MAX_BYTES,
       );
@@ -464,6 +472,100 @@ describe("ToolExecutor Output Size Guard", () => {
           "utf-8",
         ),
       ).toBe(hugeJsonStdout);
+    });
+
+    it("caps combined 45KB stdout + 45KB stderr envelope to <= 50KB and preserves full raw logs", async () => {
+      const stdout = "O".repeat(45 * 1024);
+      const stderr = "E".repeat(45 * 1024);
+      const bashTool = new BashTool(createMockTerminal(stdout, stderr, 1));
+      const registry = new ToolRegistry();
+      registry.register(bashTool);
+      const executor = createExecutor();
+
+      const [result] = await executor.execute(
+        [{ id: "bash_combined_90k", name: "bash", input: { command: "both" } }],
+        { registry, permissions: mockAllowPermissions },
+      );
+
+      expect(Buffer.byteLength(result!.content, "utf-8")).toBeLessThanOrEqual(
+        DEFAULT_MAX_BYTES,
+      );
+
+      const parsed = JSON.parse(result!.content) as {
+        stdout: string;
+        stderr: string;
+        exitCode: number;
+      };
+      expect(parsed.exitCode).toBe(1);
+      expect(parsed.stdout).toContain("[Output truncated:");
+      expect(parsed.stderr).toContain("[Output truncated:");
+      expect(
+        await fs.readFile(
+          path.join(testTmpDir, "bash_combined_90k-stdout.log"),
+          "utf-8",
+        ),
+      ).toBe(stdout);
+      expect(
+        await fs.readFile(
+          path.join(testTmpDir, "bash_combined_90k-stderr.log"),
+          "utf-8",
+        ),
+      ).toBe(stderr);
+    });
+
+    it("caps 35KB JSON-escaped quote and control-char stdout envelopes to <= 50KB and preserves original raw stdout", async () => {
+      const quoteStdout = '"'.repeat(35 * 1024);
+      const controlStdout = "\u0001".repeat(35 * 1024);
+      const executor = createExecutor();
+
+      for (const [id, rawStdout] of [
+        ["bash_escaped_quotes", quoteStdout],
+        ["bash_escaped_control", controlStdout],
+      ] as const) {
+        const bashTool = new BashTool(createMockTerminal(rawStdout, "", 0));
+        const registry = new ToolRegistry();
+        registry.register(bashTool);
+
+        const [result] = await executor.execute(
+          [{ id, name: "bash", input: { command: "escape" } }],
+          { registry, permissions: mockAllowPermissions },
+        );
+
+        expect(Buffer.byteLength(result!.content, "utf-8")).toBeLessThanOrEqual(
+          DEFAULT_MAX_BYTES,
+        );
+        const parsed = JSON.parse(result!.content) as {
+          stdout: string;
+          stderr: string;
+          exitCode: number;
+        };
+        expect(parsed.exitCode).toBe(0);
+        expect(parsed.stderr).toBe("");
+        expect(parsed.stdout).toContain("[Output truncated:");
+        expect(parsed.stdout).toContain(`${normalizedTmpDir}/${id}-stdout.log`);
+        expect(
+          await fs.readFile(path.join(testTmpDir, `${id}-stdout.log`), "utf-8"),
+        ).toBe(rawStdout);
+      }
+    });
+  });
+
+  describe("Multi-MB single-line truncation", () => {
+    it("truncates 2MB single-line output cleanly to <= 50KB preview and saves full log", async () => {
+      const executor = createExecutor();
+      const twoMb = "a".repeat(2 * 1024 * 1024);
+      const result = await executor.applySizeGuard(twoMb, "multi_mb_single");
+
+      const [preview] = result.split("\n\n[Output truncated:");
+      expect(Buffer.byteLength(preview!, "utf-8")).toBe(DEFAULT_MAX_BYTES);
+      expect(result).toContain("[Output truncated:");
+      expect(result).toContain(String(2 * 1024 * 1024));
+      expect(
+        await fs.readFile(
+          path.join(testTmpDir, "multi_mb_single.log"),
+          "utf-8",
+        ),
+      ).toBe(twoMb);
     });
   });
 
@@ -596,6 +698,28 @@ describe("ToolExecutor Output Size Guard", () => {
       expect(
         await fs.readFile(path.join(testTmpDir, `${safeId}.log`), "utf-8"),
       ).toBe(content);
+    });
+
+    it("hashes Windows reserved device names with a safe prefix so logs write safely", async () => {
+      const executor = createExecutor({ maxBytes: 10, maxLines: 100 });
+      const reservedNames = ["NUL", "con", "COM1", "aux.foo"] as const;
+      const seen = new Set<string>();
+
+      for (const rawId of reservedNames) {
+        const safeId = sanitizeLogId(rawId);
+        expect(safeId).not.toBe(rawId);
+        expect(safeId).toMatch(/^_.*-[0-9a-f]{8}$/);
+        const baseName = safeId.split(".")[0]!;
+        expect(baseName).not.toMatch(/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i);
+        expect(seen.has(safeId)).toBe(false);
+        seen.add(safeId);
+
+        const content = `CONTENT_FOR_${rawId}`;
+        await executor.applySizeGuard(content, rawId);
+        expect(
+          await fs.readFile(path.join(testTmpDir, `${safeId}.log`), "utf-8"),
+        ).toBe(content);
+      }
     });
   });
 

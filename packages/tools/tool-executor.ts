@@ -16,6 +16,8 @@ export const DEFAULT_MAX_BYTES = 50 * 1024; // 50KB
 export const DEFAULT_MAX_LINES = 1000;
 export const DEFAULT_LOG_DIR = ".odin/tmp";
 const MAX_LOG_ID_PREFIX_LENGTH = 120;
+const MAX_ENVELOPE_TIGHTEN_ITERATIONS = 16;
+const WINDOWS_RESERVED_DEVICE_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
 export interface TruncateResult {
   truncated: boolean;
@@ -35,8 +37,12 @@ export function sanitizeLogId(toolCallId: string): string {
   const rawId = toolCallId || "unknown";
   const sanitized = rawId.replace(/[^a-zA-Z0-9._-]/g, "_");
   const isReservedDot = sanitized === "." || sanitized === "..";
+  const dotIndex = sanitized.indexOf(".");
+  const baseName = dotIndex === -1 ? sanitized : sanitized.slice(0, dotIndex);
+  const isWindowsReserved = WINDOWS_RESERVED_DEVICE_RE.test(baseName);
   if (
     !isReservedDot &&
+    !isWindowsReserved &&
     sanitized === rawId &&
     sanitized.length <= MAX_LOG_ID_PREFIX_LENGTH
   ) {
@@ -44,9 +50,91 @@ export function sanitizeLogId(toolCallId: string): string {
   }
   const prefix = isReservedDot
     ? "_"
-    : sanitized.slice(0, MAX_LOG_ID_PREFIX_LENGTH);
+    : isWindowsReserved
+      ? `_${sanitized}`.slice(0, MAX_LOG_ID_PREFIX_LENGTH)
+      : sanitized.slice(0, MAX_LOG_ID_PREFIX_LENGTH);
   const hash = createHash("sha256").update(rawId).digest("hex").slice(0, 8);
   return `${prefix}-${hash}`;
+}
+
+function sliceUtf8ToBytes(content: string, maxBytes: number): string {
+  if (maxBytes <= 0 || content.length === 0) {
+    return "";
+  }
+  let candidate = content;
+  if (candidate.length > maxBytes + 1) {
+    let cut = maxBytes + 1;
+    const lastCodeUnit = candidate.charCodeAt(cut - 1);
+    if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+      cut--;
+    }
+    candidate = candidate.slice(0, cut);
+  }
+  const buf = Buffer.from(candidate, "utf-8");
+  if (buf.length <= maxBytes) {
+    return candidate;
+  }
+  let end = maxBytes;
+  while (end > 0) {
+    const byte = buf[end];
+    if (byte === undefined || (byte & 0xc0) !== 0x80) {
+      break;
+    }
+    end--;
+  }
+  return buf.subarray(0, end).toString("utf-8");
+}
+
+function serializedPayloadBytes(value: string): number {
+  return Buffer.byteLength(JSON.stringify(value), "utf-8") - 2;
+}
+
+function countRawLines(content: string): number {
+  return content.length === 0 ? 0 : content.split("\n").length;
+}
+
+function computeWaterFillCap(a: number, b: number, budget: number): number {
+  if (budget <= 0) {
+    return 0;
+  }
+  const low = Math.min(a, b);
+  const high = Math.max(a, b);
+  if (low + high <= budget) {
+    return high;
+  }
+  if (low * 2 <= budget) {
+    return budget - low;
+  }
+  return Math.floor(budget / 2);
+}
+
+function fitPreviewToSerializedBytes(
+  preview: string,
+  maxSerializedPayloadBytes: number,
+): string {
+  if (maxSerializedPayloadBytes <= 0 || preview.length === 0) {
+    return "";
+  }
+  if (serializedPayloadBytes(preview) <= maxSerializedPayloadBytes) {
+    return preview;
+  }
+  let low = 0;
+  let high = Math.min(
+    Buffer.byteLength(preview, "utf-8"),
+    maxSerializedPayloadBytes,
+  );
+  let best = "";
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = sliceUtf8ToBytes(preview, mid);
+    if (serializedPayloadBytes(candidate) <= maxSerializedPayloadBytes) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
 }
 
 export function truncateToLimits(
@@ -68,21 +156,11 @@ export function truncateToLimits(
   }
 
   let preview = lines.slice(0, maxLines).join("\n");
-  if (Buffer.byteLength(preview, "utf-8") > maxBytes) {
-    if (maxBytes <= 0) {
-      preview = "";
-    } else {
-      const buf = Buffer.from(preview, "utf-8");
-      let end = maxBytes;
-      while (end > 0) {
-        const byte = buf[end];
-        if (byte === undefined || (byte & 0xc0) !== 0x80) {
-          break;
-        }
-        end--;
-      }
-      preview = buf.subarray(0, end).toString("utf-8");
-    }
+  if (
+    preview.length > maxBytes ||
+    Buffer.byteLength(preview, "utf-8") > maxBytes
+  ) {
+    preview = sliceUtf8ToBytes(preview, maxBytes);
   }
 
   return {
@@ -160,6 +238,15 @@ export interface ToolExecutionContext {
   readonly callbacks?: ToolCallbacks;
 }
 
+interface BashFieldState {
+  readonly original: string;
+  readonly suffix: string;
+  readonly totalLines: number;
+  readonly totalBytes: number;
+  preview: string;
+  notice: string | null;
+}
+
 export class ToolExecutor {
   private readonly maxBytes: number;
   private readonly maxLines: number;
@@ -171,9 +258,10 @@ export class ToolExecutor {
     this.logDir = options.logDir ?? DEFAULT_LOG_DIR;
   }
 
-  private async persistAndFormatTruncation(
+  private async saveLogAndBuildNotice(
     content: string,
-    truncated: TruncateResult,
+    totalLines: number,
+    totalBytes: number,
     toolCallId: string,
     suffix = "",
   ): Promise<string> {
@@ -205,35 +293,183 @@ export class ToolExecutor {
       : `Full output saved to: ${normalizedLogPath}${gitignoreWarning ? ` (${gitignoreWarning})` : ""}`;
 
     const limitDescription = `${formatByteLimit(this.maxBytes)} or ${this.maxLines} lines`;
-    const notice = `\n\n[Output truncated: exceeded size limit (${limitDescription}). Original size: ${truncated.totalLines} lines, ${truncated.totalBytes} bytes (${(truncated.totalBytes / 1024).toFixed(1)}KB). ${saveStatus}]`;
-
-    return truncated.preview + notice;
+    return `\n\n[Output truncated: exceeded size limit (${limitDescription}). Original size: ${totalLines} lines, ${totalBytes} bytes (${(totalBytes / 1024).toFixed(1)}KB). ${saveStatus}]`;
   }
 
-  private async guardText(
+  private async persistAndFormatTruncation(
     content: string,
+    truncated: TruncateResult,
     toolCallId: string,
-    suffix: string,
+    suffix = "",
   ): Promise<string> {
-    if (content.length === 0) {
-      return content;
-    }
-    const truncated = truncateToLimits(content, this.maxBytes, this.maxLines);
-    if (!truncated.truncated) {
-      return content;
-    }
-    return this.persistAndFormatTruncation(
+    const notice = await this.saveLogAndBuildNotice(
       content,
-      truncated,
+      truncated.totalLines,
+      truncated.totalBytes,
       toolCallId,
       suffix,
     );
+    return truncated.preview + notice;
+  }
+
+  private async createBashFieldState(
+    content: string,
+    toolCallId: string,
+    suffix: string,
+  ): Promise<BashFieldState> {
+    const truncated = truncateToLimits(content, this.maxBytes, this.maxLines);
+    const notice = truncated.truncated
+      ? await this.saveLogAndBuildNotice(
+          content,
+          truncated.totalLines,
+          truncated.totalBytes,
+          toolCallId,
+          suffix,
+        )
+      : null;
+    return {
+      original: content,
+      suffix,
+      totalLines: truncated.totalLines,
+      totalBytes: truncated.totalBytes,
+      preview: truncated.preview,
+      notice,
+    };
+  }
+
+  private async ensureFieldNotice(
+    field: BashFieldState,
+    toolCallId: string,
+  ): Promise<void> {
+    if (field.notice === null) {
+      field.notice = await this.saveLogAndBuildNotice(
+        field.original,
+        field.totalLines,
+        field.totalBytes,
+        toolCallId,
+        field.suffix,
+      );
+    }
+  }
+
+  private async guardBashEnvelope(
+    parsed: Record<string, unknown> & {
+      stdout: string;
+      stderr: string;
+      exitCode: number;
+    },
+    rawContent: string,
+    toolCallId: string,
+  ): Promise<string> {
+    const stdout = await this.createBashFieldState(
+      parsed.stdout,
+      toolCallId,
+      "-stdout",
+    );
+    const stderr = await this.createBashFieldState(
+      parsed.stderr,
+      toolCallId,
+      "-stderr",
+    );
+
+    const fields: [BashFieldState, BashFieldState] = [stdout, stderr];
+
+    const combinedPreviewLines =
+      countRawLines(stdout.preview) + countRawLines(stderr.preview);
+    if (combinedPreviewLines > this.maxLines) {
+      const lineCap = computeWaterFillCap(
+        countRawLines(stdout.preview),
+        countRawLines(stderr.preview),
+        this.maxLines,
+      );
+      for (const field of fields) {
+        if (countRawLines(field.preview) > lineCap) {
+          await this.ensureFieldNotice(field, toolCallId);
+          field.preview =
+            lineCap <= 0
+              ? ""
+              : field.preview.split("\n").slice(0, lineCap).join("\n");
+        }
+      }
+    }
+
+    const baseEnvelopeBytes = Buffer.byteLength(
+      JSON.stringify({ ...parsed, stdout: "", stderr: "" }),
+      "utf-8",
+    );
+
+    for (let i = 0; i < MAX_ENVELOPE_TIGHTEN_ITERATIONS; i++) {
+      const stdoutNoticeBytes =
+        stdout.notice !== null ? serializedPayloadBytes(stdout.notice) : 0;
+      const stderrNoticeBytes =
+        stderr.notice !== null ? serializedPayloadBytes(stderr.notice) : 0;
+      const availableForPreviews =
+        this.maxBytes -
+        baseEnvelopeBytes -
+        stdoutNoticeBytes -
+        stderrNoticeBytes;
+
+      const stdoutPayloadBytes = serializedPayloadBytes(stdout.preview);
+      const stderrPayloadBytes = serializedPayloadBytes(stderr.preview);
+      if (stdoutPayloadBytes + stderrPayloadBytes <= availableForPreviews) {
+        break;
+      }
+
+      const byteCap = computeWaterFillCap(
+        stdoutPayloadBytes,
+        stderrPayloadBytes,
+        availableForPreviews,
+      );
+
+      let addedNotice = false;
+      for (const [field, payloadBytes] of [
+        [stdout, stdoutPayloadBytes],
+        [stderr, stderrPayloadBytes],
+      ] as const) {
+        if (payloadBytes > byteCap && field.notice === null) {
+          await this.ensureFieldNotice(field, toolCallId);
+          addedNotice = true;
+        }
+      }
+      if (addedNotice) {
+        continue;
+      }
+
+      let shrank = false;
+      for (const [field, payloadBytes] of [
+        [stdout, stdoutPayloadBytes],
+        [stderr, stderrPayloadBytes],
+      ] as const) {
+        if (payloadBytes > byteCap) {
+          const nextPreview = fitPreviewToSerializedBytes(
+            field.preview,
+            byteCap,
+          );
+          if (nextPreview !== field.preview) {
+            field.preview = nextPreview;
+            shrank = true;
+          }
+        }
+      }
+      if (!shrank) {
+        break;
+      }
+    }
+
+    if (stdout.notice === null && stderr.notice === null) {
+      return rawContent;
+    }
+
+    return JSON.stringify({
+      ...parsed,
+      stdout: stdout.preview + (stdout.notice ?? ""),
+      stderr: stderr.preview + (stderr.notice ?? ""),
+    });
   }
 
   public async applySizeGuard(
     content: string,
     toolCallId: string,
-    _toolName?: string,
   ): Promise<string> {
     if (typeof content !== "string" || content.length === 0) {
       return content;
@@ -249,27 +485,7 @@ export class ToolExecutor {
     const parsed = tryParseStructuredJson(content);
     if (parsed !== null) {
       if (isBashEnvelope(parsed)) {
-        const guardedStdout = await this.guardText(
-          parsed.stdout,
-          toolCallId,
-          "-stdout",
-        );
-        const guardedStderr = await this.guardText(
-          parsed.stderr,
-          toolCallId,
-          "-stderr",
-        );
-        if (
-          guardedStdout === parsed.stdout &&
-          guardedStderr === parsed.stderr
-        ) {
-          return content;
-        }
-        return JSON.stringify({
-          ...parsed,
-          stdout: guardedStdout,
-          stderr: guardedStderr,
-        });
+        return this.guardBashEnvelope(parsed, content, toolCallId);
       }
 
       // Structured/JSON tool results must never be truncated in a way that breaks their schema
@@ -322,11 +538,7 @@ export class ToolExecutor {
           }),
       });
 
-      const content = await this.applySizeGuard(
-        result.content,
-        call.id,
-        call.name,
-      );
+      const content = await this.applySizeGuard(result.content, call.id);
 
       const message: ToolMessage = {
         role: "tool",
