@@ -4,6 +4,7 @@ import {
   GitLogTool,
   GitCommitTool,
   GitStatusTool,
+  ToolExecutor,
   ToolRegistry,
 } from "./index";
 import {
@@ -11,6 +12,7 @@ import {
   NodeGit,
   type Git,
   type GitCommitLog,
+  type PermissionManager,
 } from "@odin/runtime";
 import fs from "node:fs";
 import os from "node:os";
@@ -198,8 +200,22 @@ describe("Git Tools Parameter Validation", () => {
   });
 });
 
-describe("GitDiffTool Truncation", () => {
-  it("truncates diff output when exceeding 1000 lines", async () => {
+describe("GitDiffTool Truncation via ToolExecutor", () => {
+  const allowPermissions: PermissionManager = {
+    request: async () => "allow-always",
+  };
+
+  let logDir: string;
+
+  beforeEach(() => {
+    logDir = fs.mkdtempSync(path.join(os.tmpdir(), "odin-git-diff-test-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(logDir, { recursive: true, force: true });
+  });
+
+  it("returns raw diff directly from GitDiffTool so ToolExecutor saves full output once", async () => {
     const longDiff = Array.from({ length: 1200 }, (_, i) => `+line ${i}`).join(
       "\n",
     );
@@ -216,15 +232,31 @@ describe("GitDiffTool Truncation", () => {
     };
 
     const tool = new GitDiffTool(mockGit);
-    const result = await tool.execute({});
-    expect(result.content).toContain(
-      "[Diff truncated: exceeded 50KB or 1000 lines limit]",
+    const directResult = await tool.execute({});
+    expect(directResult.content).toBe(longDiff);
+    expect(directResult.content).not.toContain("[Diff truncated:");
+
+    const registry = new ToolRegistry();
+    registry.register(tool);
+    const executor = new ToolExecutor({ logDir });
+    const [result] = await executor.execute(
+      [{ id: "diff_lines_1200", name: "git_diff", input: {} }],
+      { registry, permissions: allowPermissions },
     );
-    const lines = result.content.split("\n");
-    expect(lines.slice(0, 1000).length).toBe(1000);
+
+    expect(result!.content).toContain("[Output truncated:");
+    expect(result!.content).not.toContain("[Diff truncated:");
+    const [preview] = result!.content.split("\n\n[Output truncated:");
+    expect(preview!.split("\n").length).toBe(1000);
+
+    const savedLog = fs.readFileSync(
+      path.join(logDir, "diff_lines_1200.log"),
+      "utf-8",
+    );
+    expect(savedLog).toBe(longDiff);
   });
 
-  it("truncates diff output when exceeding 50KB", async () => {
+  it("truncates diff output exceeding 50KB once through ToolExecutor and preserves full log", async () => {
     const longLine = "a".repeat(600);
     const largeDiff = Array.from({ length: 100 }, () => longLine).join("\n");
     expect(Buffer.byteLength(largeDiff, "utf-8")).toBeGreaterThan(50 * 1024);
@@ -242,10 +274,24 @@ describe("GitDiffTool Truncation", () => {
     };
 
     const tool = new GitDiffTool(mockGit);
-    const result = await tool.execute({});
-    expect(result.content).toContain(
-      "[Diff truncated: exceeded 50KB or 1000 lines limit]",
+    const registry = new ToolRegistry();
+    registry.register(tool);
+    const executor = new ToolExecutor({ logDir });
+    const [result] = await executor.execute(
+      [{ id: "diff_bytes_60k", name: "git_diff", input: {} }],
+      { registry, permissions: allowPermissions },
     );
+
+    expect(result!.content).toContain("[Output truncated:");
+    expect(result!.content).not.toContain("[Diff truncated:");
+    const [preview] = result!.content.split("\n\n[Output truncated:");
+    expect(Buffer.byteLength(preview!, "utf-8")).toBeLessThanOrEqual(50 * 1024);
+
+    const savedLog = fs.readFileSync(
+      path.join(logDir, "diff_bytes_60k.log"),
+      "utf-8",
+    );
+    expect(savedLog).toBe(largeDiff);
   });
 });
 

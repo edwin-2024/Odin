@@ -12,7 +12,7 @@ export class GitDiffTool implements Tool<GitDiffInput> {
   readonly executionMode = "parallel" as const;
 
   readonly description =
-    "Inspect git diffs for working tree, staged changes, or against specific branches/commits. Output is capped at 50KB / 1000 lines to prevent context blowout.";
+    "Inspect git diffs for working tree, staged changes, or against specific branches/commits.";
 
   readonly schema = {
     type: "object" as const,
@@ -56,27 +56,7 @@ export class GitDiffTool implements Tool<GitDiffInput> {
       }
     }
 
-    const MAX_LINES = 1000;
-    const MAX_BYTES = 50 * 1024; // 50KB
-
-    let diff = await this.git.diff(input);
-
-    let truncated = false;
-    const lines = diff.split("\n");
-    if (lines.length > MAX_LINES) {
-      diff = lines.slice(0, MAX_LINES).join("\n");
-      truncated = true;
-    }
-
-    if (Buffer.byteLength(diff, "utf-8") > MAX_BYTES) {
-      const buf = Buffer.from(diff, "utf-8").subarray(0, MAX_BYTES);
-      diff = buf.toString("utf-8");
-      truncated = true;
-    }
-
-    if (truncated) {
-      diff += "\n\n[Diff truncated: exceeded 50KB or 1000 lines limit]";
-    }
+    const diff = await this.git.diff(input);
 
     return {
       content: diff,
