@@ -548,6 +548,213 @@ describe("ToolExecutor Output Size Guard", () => {
         ).toBe(rawStdout);
       }
     });
+
+    it("truncates bash stdout exceeding 1000 lines even when serialized JSON is under 50KB", async () => {
+      const stdout = Array.from({ length: 1500 }, (_, i) => `l${i + 1}`).join(
+        "\n",
+      );
+      const serialized = JSON.stringify({ stdout, stderr: "", exitCode: 0 });
+      expect(Buffer.byteLength(serialized, "utf-8")).toBeLessThan(
+        DEFAULT_MAX_BYTES,
+      );
+
+      const bashTool = new BashTool(createMockTerminal(stdout, "", 0));
+      const registry = new ToolRegistry();
+      registry.register(bashTool);
+      const executor = createExecutor();
+
+      const [result] = await executor.execute(
+        [{ id: "bash_1500_lines", name: "bash", input: { command: "seq" } }],
+        { registry, permissions: mockAllowPermissions },
+      );
+
+      const parsed = JSON.parse(result!.content) as {
+        stdout: string;
+        stderr: string;
+        exitCode: number;
+      };
+      expect(parsed.exitCode).toBe(0);
+      expect(parsed.stderr).toBe("");
+      expect(parsed.stdout).toContain("[Output truncated:");
+      expect(parsed.stdout).toContain("1500 lines");
+      const [preview] = parsed.stdout.split("\n\n[Output truncated:");
+      expect(preview!.split("\n").length).toBe(DEFAULT_MAX_LINES);
+      expect(
+        await fs.readFile(
+          path.join(testTmpDir, "bash_1500_lines-stdout.log"),
+          "utf-8",
+        ),
+      ).toBe(stdout);
+    });
+
+    it("truncates bash stdout under custom maxLines: 5 with 20 short lines", async () => {
+      const stdout = Array.from({ length: 20 }, (_, i) => `s${i + 1}`).join(
+        "\n",
+      );
+      const bashTool = new BashTool(createMockTerminal(stdout, "", 0));
+      const registry = new ToolRegistry();
+      registry.register(bashTool);
+      const executor = createExecutor({ maxLines: 5 });
+
+      const [result] = await executor.execute(
+        [{ id: "bash_custom_lines", name: "bash", input: { command: "seq" } }],
+        { registry, permissions: mockAllowPermissions },
+      );
+
+      const parsed = JSON.parse(result!.content) as {
+        stdout: string;
+        stderr: string;
+        exitCode: number;
+      };
+      expect(parsed.stdout).toContain(
+        "[Output truncated: exceeded size limit (50KB or 5 lines).",
+      );
+      const [preview] = parsed.stdout.split("\n\n[Output truncated:");
+      expect(preview!.split("\n")).toEqual(["s1", "s2", "s3", "s4", "s5"]);
+      expect(
+        await fs.readFile(
+          path.join(testTmpDir, "bash_custom_lines-stdout.log"),
+          "utf-8",
+        ),
+      ).toBe(stdout);
+    });
+
+    it("compacts pretty-printed bash envelopes exceeding maxLines when stdout and stderr fit", async () => {
+      const prettyEnvelope = JSON.stringify(
+        { stdout: "ok", stderr: "", exitCode: 0 },
+        null,
+        2,
+      );
+      const tool = new MockCommandTool("bash");
+      const registry = new ToolRegistry();
+      registry.register(tool);
+      const executor = createExecutor({ maxLines: 2 });
+
+      const [result] = await executor.execute(
+        [{ id: "bash_pretty", name: "bash", input: { output: prettyEnvelope } }],
+        { registry, permissions: mockAllowPermissions },
+      );
+
+      expect(result!.content.split("\n").length).toBe(1);
+      expect(JSON.parse(result!.content)).toEqual({
+        stdout: "ok",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it("does not truncate stdout of non-bash tools returning extra keys alongside stdout/stderr/exitCode", async () => {
+      const payload = JSON.stringify({
+        stdout: "ok",
+        stderr: "",
+        exitCode: 0,
+        records: Array.from({ length: 1500 }, (_, i) => ({
+          id: i,
+          msg: "structured record payload data",
+        })),
+      });
+      expect(Buffer.byteLength(payload, "utf-8")).toBeGreaterThan(
+        DEFAULT_MAX_BYTES,
+      );
+
+      const tool = new MockCommandTool("custom_report");
+      const registry = new ToolRegistry();
+      registry.register(tool);
+      const executor = createExecutor();
+
+      const [result] = await executor.execute(
+        [{ id: "non_bash_env", name: "custom_report", input: { output: payload } }],
+        { registry, permissions: mockAllowPermissions },
+      );
+
+      expect(result!.content).toBe(payload);
+      const logExists = await fs
+        .access(path.join(testTmpDir, "non_bash_env-stdout.log"))
+        .then(() => true)
+        .catch(() => false);
+      expect(logExists).toBe(false);
+    });
+
+    it("does not falsely treat non-bash exact-3-key JSON as a bash envelope", async () => {
+      const payload = JSON.stringify({
+        stdout: "x".repeat(DEFAULT_MAX_BYTES + 1000),
+        stderr: "",
+        exitCode: 0,
+      });
+      const tool = new MockCommandTool("inspect_envelope");
+      const registry = new ToolRegistry();
+      registry.register(tool);
+      const executor = createExecutor();
+
+      const [result] = await executor.execute(
+        [{ id: "non_bash_exact3", name: "inspect_envelope", input: { output: payload } }],
+        { registry, permissions: mockAllowPermissions },
+      );
+
+      expect(result!.content).toBe(payload);
+    });
+
+    it("does not truncate bash stdout when envelope has extra keys", async () => {
+      const payload = JSON.stringify({
+        stdout: "x".repeat(DEFAULT_MAX_BYTES + 1000),
+        stderr: "",
+        exitCode: 0,
+        extra: true,
+      });
+      const tool = new MockCommandTool("bash");
+      const registry = new ToolRegistry();
+      registry.register(tool);
+      const executor = createExecutor();
+
+      const [result] = await executor.execute(
+        [{ id: "bash_extra_key", name: "bash", input: { output: payload } }],
+        { registry, permissions: mockAllowPermissions },
+      );
+
+      expect(result!.content).toBe(payload);
+    });
+  });
+
+  describe("Option validation and zero-limit edge cases", () => {
+    it("rejects NaN, Infinity, negative, and fractional maxBytes/maxLines options", () => {
+      for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1, 10.5, 1.1 * 1024]) {
+        expect(() => createExecutor({ maxBytes: bad })).toThrow(RangeError);
+        expect(() => createExecutor({ maxLines: bad })).toThrow(RangeError);
+      }
+    });
+
+    it("handles empty string with maxBytes: 0 and maxLines: 0 cleanly", async () => {
+      const executor = createExecutor({ maxBytes: 0, maxLines: 0 });
+      expect(await executor.applySizeGuard("", "zero_empty")).toBe("");
+
+      const bashTool = new BashTool(createMockTerminal("", "", 0));
+      const registry = new ToolRegistry();
+      registry.register(bashTool);
+      const [result] = await executor.execute(
+        [{ id: "bash_zero_empty", name: "bash", input: { command: "true" } }],
+        { registry, permissions: mockAllowPermissions },
+      );
+      expect(JSON.parse(result!.content)).toEqual({
+        stdout: "",
+        stderr: "",
+        exitCode: 0,
+      });
+      const stdoutLogExists = await fs
+        .access(path.join(testTmpDir, "bash_zero_empty-stdout.log"))
+        .then(() => true)
+        .catch(() => false);
+      expect(stdoutLogExists).toBe(false);
+    });
+
+    it("truncates non-empty content to empty preview when maxBytes: 0 or maxLines: 0", async () => {
+      const zeroBytes = createExecutor({ maxBytes: 0, maxLines: 10 });
+      const byteRes = await zeroBytes.applySizeGuard("hello", "zero_bytes");
+      expect(byteRes.startsWith("\n\n[Output truncated:")).toBe(true);
+
+      const zeroLines = createExecutor({ maxBytes: 100, maxLines: 0 });
+      const lineRes = await zeroLines.applySizeGuard("hello", "zero_lines");
+      expect(lineRes.startsWith("\n\n[Output truncated:")).toBe(true);
+    });
   });
 
   describe("Multi-MB single-line truncation", () => {
@@ -743,6 +950,83 @@ describe("ToolExecutor Output Size Guard", () => {
         "[Output truncated: exceeded size limit (20 bytes or 5 lines).",
       );
       expect(result).toContain("Failed to save full output to");
+    });
+
+    it("writes separate log files without overwriting on duplicate toolCallId", async () => {
+      const executor = createExecutor({ maxBytes: 10, maxLines: 100 });
+      const first = "FIRST_CALL_FULL_OUTPUT";
+      const second = "SECOND_CALL_FULL_OUTPUT";
+
+      const res1 = await executor.applySizeGuard(first, "dup_call");
+      const res2 = await executor.applySizeGuard(second, "dup_call");
+
+      expect(res1).toContain(`${normalizedTmpDir}/dup_call.log`);
+      expect(res2).toContain(`${normalizedTmpDir}/dup_call-2.log`);
+      expect(
+        await fs.readFile(path.join(testTmpDir, "dup_call.log"), "utf-8"),
+      ).toBe(first);
+      expect(
+        await fs.readFile(path.join(testTmpDir, "dup_call-2.log"), "utf-8"),
+      ).toBe(second);
+    });
+
+    it("does not collide empty or whitespace-only toolCallId with literal 'unknown'", async () => {
+      const executor = createExecutor({ maxBytes: 10, maxLines: 100 });
+      const emptyId = sanitizeLogId("");
+      const wsId = sanitizeLogId("   ");
+      const unknownId = sanitizeLogId("unknown");
+
+      expect(emptyId).not.toBe(unknownId);
+      expect(wsId).not.toBe(unknownId);
+      expect(emptyId).not.toBe(wsId);
+
+      await executor.applySizeGuard("EMPTY_ID_PAYLOAD", "");
+      await executor.applySizeGuard("WS_ID_PAYLOAD", "   ");
+      await executor.applySizeGuard("UNKNOWN_ID_PAYLOAD", "unknown");
+
+      expect(
+        await fs.readFile(path.join(testTmpDir, `${emptyId}.log`), "utf-8"),
+      ).toBe("EMPTY_ID_PAYLOAD");
+      expect(
+        await fs.readFile(path.join(testTmpDir, `${wsId}.log`), "utf-8"),
+      ).toBe("WS_ID_PAYLOAD");
+      expect(
+        await fs.readFile(path.join(testTmpDir, `${unknownId}.log`), "utf-8"),
+      ).toBe("UNKNOWN_ID_PAYLOAD");
+    });
+
+    it("truncates oversized thrown tool errors and saves full error text to disk", async () => {
+      const hugeMessage = "E".repeat(DEFAULT_MAX_BYTES + 2000);
+      const throwingTool: Tool<Record<string, never>> = {
+        name: "exploding_tool",
+        executionMode: "serial",
+        description: "Always throws a huge error",
+        schema: { type: "object", properties: {} },
+        async execute() {
+          throw new Error(hugeMessage);
+        },
+      };
+      const registry = new ToolRegistry();
+      registry.register(throwingTool);
+      const executor = createExecutor();
+
+      const [result] = await executor.execute(
+        [{ id: "huge_error_call", name: "exploding_tool", input: {} }],
+        { registry, permissions: mockAllowPermissions },
+      );
+
+      expect(result!.content.startsWith("Error executing tool: ")).toBe(true);
+      expect(result!.content).toContain("[Output truncated:");
+      const [preview] = result!.content.split("\n\n[Output truncated:");
+      expect(Buffer.byteLength(preview!, "utf-8")).toBeLessThanOrEqual(
+        DEFAULT_MAX_BYTES,
+      );
+      expect(
+        await fs.readFile(
+          path.join(testTmpDir, "huge_error_call.log"),
+          "utf-8",
+        ),
+      ).toBe(`Error executing tool: ${hugeMessage}`);
     });
   });
 

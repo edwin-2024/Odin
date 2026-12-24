@@ -14,19 +14,33 @@ export interface ToolExecutorOptions {
 
 export const DEFAULT_MAX_BYTES = 50 * 1024; // 50KB
 export const DEFAULT_MAX_LINES = 1000;
-export const DEFAULT_LOG_DIR = ".odin/tmp";
+const DEFAULT_LOG_DIR = ".odin/tmp";
 const MAX_LOG_ID_PREFIX_LENGTH = 120;
+const MAX_LOG_WRITE_ATTEMPTS = 100;
 const MAX_ENVELOPE_TIGHTEN_ITERATIONS = 16;
 const WINDOWS_RESERVED_DEVICE_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 
-export interface TruncateResult {
+interface TruncateResult {
   truncated: boolean;
   preview: string;
   totalLines: number;
   totalBytes: number;
 }
 
-export function formatByteLimit(bytes: number): string {
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function validateLimitOption(name: string, value: number): number {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new RangeError(
+      `${name} must be a non-negative finite integer (received ${value})`,
+    );
+  }
+  return value === 0 ? 0 : value;
+}
+
+function formatByteLimit(bytes: number): string {
   if (bytes >= 1024 && bytes % 1024 === 0) {
     return `${bytes / 1024}KB`;
   }
@@ -34,7 +48,14 @@ export function formatByteLimit(bytes: number): string {
 }
 
 export function sanitizeLogId(toolCallId: string): string {
-  const rawId = toolCallId || "unknown";
+  if (toolCallId.trim().length === 0) {
+    const hash = createHash("sha256")
+      .update(toolCallId)
+      .digest("hex")
+      .slice(0, 8);
+    return `unnamed-call-${hash}`;
+  }
+  const rawId = toolCallId;
   const sanitized = rawId.replace(/[^a-zA-Z0-9._-]/g, "_");
   const isReservedDot = sanitized === "." || sanitized === "..";
   const dotIndex = sanitized.indexOf(".");
@@ -58,12 +79,13 @@ export function sanitizeLogId(toolCallId: string): string {
 }
 
 function sliceUtf8ToBytes(content: string, maxBytes: number): string {
-  if (maxBytes <= 0 || content.length === 0) {
+  const limit = Math.floor(maxBytes);
+  if (!Number.isFinite(limit) || limit <= 0 || content.length === 0) {
     return "";
   }
   let candidate = content;
-  if (candidate.length > maxBytes + 1) {
-    let cut = maxBytes + 1;
+  if (candidate.length > limit + 1) {
+    let cut = limit + 1;
     const lastCodeUnit = candidate.charCodeAt(cut - 1);
     if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
       cut--;
@@ -71,10 +93,10 @@ function sliceUtf8ToBytes(content: string, maxBytes: number): string {
     candidate = candidate.slice(0, cut);
   }
   const buf = Buffer.from(candidate, "utf-8");
-  if (buf.length <= maxBytes) {
+  if (buf.length <= limit) {
     return candidate;
   }
-  let end = maxBytes;
+  let end = limit;
   while (end > 0) {
     const byte = buf[end];
     if (byte === undefined || (byte & 0xc0) !== 0x80) {
@@ -137,11 +159,20 @@ function fitPreviewToSerializedBytes(
   return best;
 }
 
-export function truncateToLimits(
+function truncateToLimits(
   content: string,
   maxBytes: number = DEFAULT_MAX_BYTES,
   maxLines: number = DEFAULT_MAX_LINES,
 ): TruncateResult {
+  if (content.length === 0) {
+    return {
+      truncated: false,
+      preview: "",
+      totalLines: 0,
+      totalBytes: 0,
+    };
+  }
+
   const lines = content.split("\n");
   const totalLines = lines.length;
   const totalBytes = Buffer.byteLength(content, "utf-8");
@@ -155,7 +186,7 @@ export function truncateToLimits(
     };
   }
 
-  let preview = lines.slice(0, maxLines).join("\n");
+  let preview = maxLines <= 0 ? "" : lines.slice(0, maxLines).join("\n");
   if (
     preview.length > maxBytes ||
     Buffer.byteLength(preview, "utf-8") > maxBytes
@@ -202,21 +233,29 @@ function tryParseStructuredJson(content: string): object | null {
   }
 }
 
-function isBashEnvelope(
-  value: object,
-): value is Record<string, unknown> & {
+interface BashEnvelope {
   stdout: string;
   stderr: string;
   exitCode: number;
-} {
+}
+
+function isBashEnvelope(value: object): value is BashEnvelope {
   if (Array.isArray(value)) {
+    return false;
+  }
+  const keys = Object.keys(value);
+  if (keys.length !== 3) {
     return false;
   }
   const record = value as Record<string, unknown>;
   return (
+    Object.prototype.hasOwnProperty.call(record, "stdout") &&
+    Object.prototype.hasOwnProperty.call(record, "stderr") &&
+    Object.prototype.hasOwnProperty.call(record, "exitCode") &&
     typeof record.stdout === "string" &&
     typeof record.stderr === "string" &&
-    typeof record.exitCode === "number"
+    typeof record.exitCode === "number" &&
+    Number.isFinite(record.exitCode)
   );
 }
 
@@ -253,8 +292,14 @@ export class ToolExecutor {
   private readonly logDir: string;
 
   constructor(options: ToolExecutorOptions = {}) {
-    this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
-    this.maxLines = options.maxLines ?? DEFAULT_MAX_LINES;
+    this.maxBytes = validateLimitOption(
+      "maxBytes",
+      options.maxBytes ?? DEFAULT_MAX_BYTES,
+    );
+    this.maxLines = validateLimitOption(
+      "maxLines",
+      options.maxLines ?? DEFAULT_MAX_LINES,
+    );
     this.logDir = options.logDir ?? DEFAULT_LOG_DIR;
   }
 
@@ -267,9 +312,8 @@ export class ToolExecutor {
   ): Promise<string> {
     const cleanLogDir = cleanLogDirectory(this.logDir);
     const safeId = sanitizeLogId(toolCallId);
-    const logFileName = `${safeId}${suffix}.log`;
-    const logFilePath = path.join(cleanLogDir, logFileName);
-    const normalizedLogPath = formatLogDisplayPath(cleanLogDir, logFileName);
+    const baseFileName = `${safeId}${suffix}.log`;
+    let normalizedLogPath = formatLogDisplayPath(cleanLogDir, baseFileName);
 
     let logSaveError: string | undefined;
     let gitignoreWarning: string | undefined;
@@ -280,12 +324,37 @@ export class ToolExecutor {
         await fs.writeFile(gitignorePath, "*\n", { flag: "wx" });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-          gitignoreWarning = `warning: failed to create .gitignore (${error instanceof Error ? error.message : String(error)})`;
+          gitignoreWarning = `warning: failed to create .gitignore (${formatErrorMessage(error)})`;
         }
       }
-      await fs.writeFile(logFilePath, content, "utf-8");
+
+      for (let attempt = 1; attempt <= MAX_LOG_WRITE_ATTEMPTS; attempt++) {
+        const candidateFileName =
+          attempt === 1
+            ? baseFileName
+            : `${safeId}${suffix}-${attempt}.log`;
+        const candidateFilePath = path.join(cleanLogDir, candidateFileName);
+        try {
+          await fs.writeFile(candidateFilePath, content, {
+            flag: "wx",
+            encoding: "utf-8",
+          });
+          normalizedLogPath = formatLogDisplayPath(
+            cleanLogDir,
+            candidateFileName,
+          );
+          logSaveError = undefined;
+          break;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+            logSaveError = `exceeded ${MAX_LOG_WRITE_ATTEMPTS} unique filename attempts`;
+            continue;
+          }
+          throw error;
+        }
+      }
     } catch (error) {
-      logSaveError = error instanceof Error ? error.message : String(error);
+      logSaveError = formatErrorMessage(error);
     }
 
     const saveStatus = logSaveError
@@ -294,22 +363,6 @@ export class ToolExecutor {
 
     const limitDescription = `${formatByteLimit(this.maxBytes)} or ${this.maxLines} lines`;
     return `\n\n[Output truncated: exceeded size limit (${limitDescription}). Original size: ${totalLines} lines, ${totalBytes} bytes (${(totalBytes / 1024).toFixed(1)}KB). ${saveStatus}]`;
-  }
-
-  private async persistAndFormatTruncation(
-    content: string,
-    truncated: TruncateResult,
-    toolCallId: string,
-    suffix = "",
-  ): Promise<string> {
-    const notice = await this.saveLogAndBuildNotice(
-      content,
-      truncated.totalLines,
-      truncated.totalBytes,
-      toolCallId,
-      suffix,
-    );
-    return truncated.preview + notice;
   }
 
   private async createBashFieldState(
@@ -353,13 +406,10 @@ export class ToolExecutor {
   }
 
   private async guardBashEnvelope(
-    parsed: Record<string, unknown> & {
-      stdout: string;
-      stderr: string;
-      exitCode: number;
-    },
+    parsed: BashEnvelope,
     rawContent: string,
     toolCallId: string,
+    initialTruncated: boolean,
   ): Promise<string> {
     const stdout = await this.createBashFieldState(
       parsed.stdout,
@@ -421,11 +471,13 @@ export class ToolExecutor {
         availableForPreviews,
       );
 
-      let addedNotice = false;
-      for (const [field, payloadBytes] of [
+      const fieldSizes = [
         [stdout, stdoutPayloadBytes],
         [stderr, stderrPayloadBytes],
-      ] as const) {
+      ] as const;
+
+      let addedNotice = false;
+      for (const [field, payloadBytes] of fieldSizes) {
         if (payloadBytes > byteCap && field.notice === null) {
           await this.ensureFieldNotice(field, toolCallId);
           addedNotice = true;
@@ -436,10 +488,7 @@ export class ToolExecutor {
       }
 
       let shrank = false;
-      for (const [field, payloadBytes] of [
-        [stdout, stdoutPayloadBytes],
-        [stderr, stderrPayloadBytes],
-      ] as const) {
+      for (const [field, payloadBytes] of fieldSizes) {
         if (payloadBytes > byteCap) {
           const nextPreview = fitPreviewToSerializedBytes(
             field.preview,
@@ -457,7 +506,7 @@ export class ToolExecutor {
     }
 
     if (stdout.notice === null && stderr.notice === null) {
-      return rawContent;
+      return initialTruncated ? JSON.stringify(parsed) : rawContent;
     }
 
     return JSON.stringify({
@@ -470,12 +519,25 @@ export class ToolExecutor {
   public async applySizeGuard(
     content: string,
     toolCallId: string,
+    toolName?: string,
   ): Promise<string> {
     if (typeof content !== "string" || content.length === 0) {
       return content;
     }
 
     const initial = truncateToLimits(content, this.maxBytes, this.maxLines);
+
+    if (toolName === "bash") {
+      const parsed = tryParseStructuredJson(content);
+      if (parsed !== null && isBashEnvelope(parsed)) {
+        return this.guardBashEnvelope(
+          parsed,
+          content,
+          toolCallId,
+          initial.truncated,
+        );
+      }
+    }
 
     // Small results or results at boundary stay byte-identical
     if (!initial.truncated) {
@@ -484,15 +546,17 @@ export class ToolExecutor {
 
     const parsed = tryParseStructuredJson(content);
     if (parsed !== null) {
-      if (isBashEnvelope(parsed)) {
-        return this.guardBashEnvelope(parsed, content, toolCallId);
-      }
-
       // Structured/JSON tool results must never be truncated in a way that breaks their schema
       return content;
     }
 
-    return this.persistAndFormatTruncation(content, initial, toolCallId);
+    const notice = await this.saveLogAndBuildNotice(
+      content,
+      initial.totalLines,
+      initial.totalBytes,
+      toolCallId,
+    );
+    return initial.preview + notice;
   }
 
   private async executeSingle(
@@ -538,7 +602,11 @@ export class ToolExecutor {
           }),
       });
 
-      const content = await this.applySizeGuard(result.content, call.id);
+      const content = await this.applySizeGuard(
+        result.content,
+        call.id,
+        call.name,
+      );
 
       const message: ToolMessage = {
         role: "tool",
@@ -548,7 +616,12 @@ export class ToolExecutor {
 
       return message;
     } catch (error) {
-      const errorMessage = `Error executing tool: ${error instanceof Error ? error.message : String(error)}`;
+      const rawErrorMessage = `Error executing tool: ${formatErrorMessage(error)}`;
+      const errorMessage = await this.applySizeGuard(
+        rawErrorMessage,
+        call.id,
+        call.name,
+      );
 
       return {
         role: "tool",
